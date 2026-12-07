@@ -1,0 +1,132 @@
+name: Offline browser and Windows regression (no publishing)
+
+on:
+  push:
+    branches: ['test/offline-regression-20261207']
+    paths: ['.github/workflows/test-offline-regression.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '1921b8ba9b609e2b4065eefbd6684439f51e22c7'
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: microsoft/setup-msbuild@v2
+      - name: Install lightweight build-only dependencies
+        run: npm install --prefix native --no-audit --no-fund
+      - name: Bundle local QR and UI code
+        run: npm run --prefix native bundle
+      - name: Generate app icon
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check pillow
+          python native/generate_icon.py
+      - name: Download official WebView2 C++ SDK (build time only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force native/deps | Out-Null
+          $url = 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.4314.35'
+          Invoke-WebRequest -Uri $url -OutFile native/webview2-sdk.zip
+          Expand-Archive -LiteralPath native/webview2-sdk.zip -DestinationPath native/deps -Force
+          if (!(Test-Path native/deps/build/native/include/WebView2.h)) { throw "WebView2 SDK header missing" }
+          if (!(Test-Path native/deps/build/native/x64/WebView2LoaderStatic.lib)) { throw "WebView2 static loader missing" }
+      - name: Compile single portable Windows EXE
+        shell: pwsh
+        run: |
+          msbuild native/CyberEncryption.vcxproj /p:Configuration=Release /p:Platform=x64 /m /verbosity:minimal
+          $exe = Get-Item native/dist/Cyber-Encryption-1.2.1-Windows-Portable.exe
+          Write-Host "Native portable EXE bytes:" $exe.Length
+          if ($exe.Length -gt 8388608) { throw "EXE unexpectedly exceeds 8 MiB" }
+      - name: Windows integration tests and real screenshot
+        run: npm run --prefix native test
+  browser:
+    name: Open original offline HTML and round-trip dummy text and file
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '1921b8ba9b609e2b4065eefbd6684439f51e22c7'
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install --disable-pip-version-check playwright==1.55.0
+          python -m playwright install --with-deps chromium
+      - name: Validate raw-key, password, and local download round-trips
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright, expect
+          import re
+          import tempfile
+
+          dummy = "Offline sample 07 – متن آزمایشی"
+          sample = b"File round trip\x00\x01\xff\n"
+          failures=[]
+          outbound=[]
+          with sync_playwright() as p, tempfile.TemporaryDirectory() as root:
+              browser = p.chromium.launch()
+              context = browser.new_context(accept_downloads=True)
+              def reject(route):
+                  outbound.append(route.request.url)
+                  route.abort()
+              context.route(re.compile(r'^https?://'), reject)
+              page=context.new_page()
+              page.on("pageerror", lambda err: failures.append(str(err)))
+              page.goto(Path("index.html").resolve().as_uri())
+              assert page.evaluate("window.isSecureContext && !!crypto.subtle")
+              page.get_by_role("button", name="Generate Key", exact=True).click()
+              source=page.locator("#inputText")
+              output=page.locator("#outputText")
+              def text_round_trip(pattern):
+                  source.fill(dummy)
+                  page.locator("#encryptBtn").click()
+                  expect(output).to_have_value(pattern)
+                  cipher=output.input_value()
+                  source.fill(cipher)
+                  page.locator("#decryptBtn").click()
+                  expect(output).to_have_value(dummy)
+              text_round_trip(re.compile(r"^[0-9a-f]{24}:[0-9a-f]{32,}$"))
+              page.locator("#keyModeBtn").click()
+              page.locator("#keyModeMenu [data-value=passphrase]").click()
+              page.locator("#passInput").fill("offline-sample-passphrase-07")
+              text_round_trip(re.compile(r"^[0-9a-f]{32}:[0-9a-f]{24}:[0-9a-f]{32,}$"))
+
+              root=Path(root)
+              plain=root/"sample.bin"
+              plain.write_bytes(sample)
+              upload=page.locator("#fileInput")
+              upload.set_input_files(plain)
+              page.locator("#encryptFileBtn").click()
+              with page.expect_download() as save:
+                  page.locator("#downloadLink").click()
+              assert save.value.suggested_filename == "sample.bin.enc"
+              encrypted=root/"sample.bin.enc"
+              save.value.save_as(encrypted)
+              assert encrypted.read_bytes().startswith(b"CE1")
+              expect(page.locator("#downloadLink")).not_to_be_visible()
+              upload.set_input_files(encrypted)
+              page.locator("#decryptFileBtn").click()
+              with page.expect_download() as save:
+                  page.locator("#downloadLink").click()
+              assert save.value.suggested_filename == "sample.bin"
+              decrypted=root/"decrypted.bin"
+              save.value.save_as(decrypted)
+              assert decrypted.read_bytes() == sample
+              assert not failures, failures
+              assert not outbound, outbound
+              browser.close()
+              print("PASS: file:// origin, default key, passphrase, CE1 binary round trip, no network requests")
+          PY
